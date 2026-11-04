@@ -38,14 +38,44 @@ Requirements on the machine: `modemmanager` (daemon + mmcli), `networkmanager`,
 `jq`. With no modem present the probe prints nothing and every cellular affordance
 stays hidden — behaviour is identical to stock.
 
+## Hotspot (share the cellular link)
+
+The panel carries a **HOTSPOT** section with its own switch, and
+`omarchy-network-hotspot` drives the whole transition:
+
+```bash
+omarchy-network-hotspot start          # or: omarchy network hotspot start
+omarchy-network-hotspot stop           # restores the Wi-Fi link it took down
+omarchy-network-hotspot toggle
+omarchy-network-hotspot status         # key/value lines the panel parses
+omarchy-network-hotspot qr             # Wi-Fi QR matrix for the AP
+sudo omarchy-network-hotspot forward   # allow client traffic through ufw
+```
+
+One radio cannot be a station and an AP at the same time on this machine, so
+starting the hotspot **turns the Wi-Fi client link off** and stopping it puts
+the same profile back. That is the intent: the hotspot shares the cellular
+link (through the tunnel) rather than rebroadcasting the Wi-Fi the machine is
+sitting on. Turning Wi-Fi back on also takes the hotspot down, because the
+radio can only do one.
+
+Everything is NetworkManager's own AP + shared-IPv4 support — NM runs dnsmasq
+for DHCP/DNS and installs the masquerade rule. No `hostapd`, no `create_ap`.
+
+`ufw`'s default forward policy is **DROP**, so on a default install clients
+get leases but no internet. The panel says so and offers a one-click
+`pkexec omarchy-network-hotspot forward`; the rule names the AP interface and
+persists.
+
 ## Layout
 
 This repository is the plugin directory itself; the layout mirrors upstream:
 
 ```
 manifest.json   # id: daniel.network (renamed from omarchy.network)
+bin/            # omarchy-network-hotspot: the AP state machine
 
-Model.js        # pure logic: probe script, parsers, icons, labels
+Model.js        # pure logic: probe scripts, parsers, icons, labels
 Panel.qml       # bar widget + popup panel
 ```
 
