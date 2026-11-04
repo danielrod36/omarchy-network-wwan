@@ -62,10 +62,20 @@ radio can only do one.
 Everything is NetworkManager's own AP + shared-IPv4 support — NM runs dnsmasq
 for DHCP/DNS and installs the masquerade rule. No `hostapd`, no `create_ap`.
 
-`ufw`'s default forward policy is **DROP**, so on a default install clients
-get leases but no internet. The panel says so and offers a one-click
-`pkexec omarchy-network-hotspot forward`; the rule names the AP interface and
-persists.
+`ufw`'s default policies are **DROP** for input and forward, so a client needs
+three separate openings, and missing any one looks identical from the client —
+"connected, no internet":
+
+| Opening | Needed for | Why it is easy to miss |
+|---|---|---|
+| FORWARD | client traffic out | default forward policy is DROP |
+| INPUT udp/67 | DHCP leases | the DISCOVER arrives from `0.0.0.0`, so the rule cannot be subnet-scoped |
+| INPUT tcp+udp/53 | DNS to dnsmasq | default input policy is DROP |
+
+The panel names whichever is missing rather than gesturing at the firewall, and
+offers a one-click `pkexec omarchy-network-hotspot forward` that installs all
+three. They are persistent and scoped to the AP interface; the DNS rule is
+additionally scoped to the hotspot subnet.
 
 ## Layout
 
