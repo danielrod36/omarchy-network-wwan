@@ -29,23 +29,83 @@ function connectivityState(kind, connectivity, states, checksEnabled) {
   return "unknown"
 }
 
-function connectionIcon(kind, signalStrength, connectivity) {
+function connectionIcon(kind, signalStrength, connectivity, brokenModem) {
   var restricted = connectivity === "portal" || connectivity === "limited"
   if (kind === "wifi") return restricted ? "󰤩" : wifiIconFor(signalStrength)
   if (kind === "ethernet") return restricted ? "󰈂" : "󰈀"
   // A hotspot is the machine serving clients, not joining a network, so the
   // signal bars say nothing; the access-point glyph does.
   if (kind === "hotspot") return "󰀃"
-  // Cellular has no separate blocked glyph yet; the signal bars stand in
-  // either way, and the hero meta carries the restriction state.
-  if (kind === "wwan") return wwanIconFor(signalStrength)
+  // Cellular bars come from ModemManager's signal quality; a modem that gave
+  // up gets an alert glyph instead, because one bar would read as weak signal.
+  if (kind === "wwan") return wwanIconFor(signalStrength, brokenModem)
+  // With no other link up, the modem *is* the story, so its fault shows here
+  // rather than the generic disconnected glyph.
+  if (kind === "disconnected" && brokenModem) return wwanAlertIcon()
   return "󰤮"
+}
+
+// ModemManager writes "--" into JSON fields that do not apply (no operator
+// yet, a live modem with nothing failed). Treat that, and the empty string,
+// as absence so callers can test truthiness directly.
+function normalizeModemField(value) {
+  var text = String(value === undefined || value === null ? "" : value).trim()
+  return text === "--" ? "" : text
+}
+
+// Which modem states mean "this will not connect on its own". Three cases,
+// all observed on the EG25 in this machine:
+//
+//   failed                      ModemManager gave up after one bad init and
+//                               never retries -- it sits dead until restart.
+//   enabling + power off        A flap that never settles: MM asks the module
+//                               to enable while its power state is still off,
+//                               the module answers "Invalid transition", and
+//                               the pair loops forever every ~2s. A healthy
+//                               enabling already reads power on.
+//   disabled + radio enabled    The user-facing radio switch is on, so the
+//                               modem was not switched off deliberately, but
+//                               nothing will bring it back by itself.
+//
+// `searching`, `registered`, `connected` and a brief `enabling` with power on
+// are all healthy and must never be reported as faults.
+function wwanBroken(status) {
+  if (!status || !status.available) return false
+  var state = String(status.state || "")
+  if (state === "failed") return true
+  if (state === "enabling" && String(status.power || "") === "off") return true
+  if (state === "disabled" && String(status.radio || "") === "enabled") return true
+  return false
+}
+
+// Human wording for the fault. Empty means "nothing to report".
+function wwanFaultLabel(status) {
+  if (!wwanBroken(status)) return ""
+  var state = String(status.state || "")
+  if (state === "enabling") return "Modem not responding"
+  if (state === "disabled") return "Modem disabled"
+  var reason = String(status.failedReason || "")
+  if (reason === "sim-missing") return "Modem failed: no SIM detected"
+  if (reason === "sim-error") return "Modem failed: SIM error"
+  if (reason === "sim-locked") return "Modem failed: SIM locked"
+  if (reason === "sim-busy") return "Modem failed: SIM busy"
+  if (reason === "") return "Modem failed"
+  return "Modem failed: " + reason
+}
+
+// A dead modem still reports signal 0, which draws one bar and reads as a weak
+// signal rather than a broken radio, and the operator field is often blank, so
+// the hero loses its name too. Both get their own treatment instead.
+function wwanAlertIcon() {
+  return "󰅙"
 }
 
 // Cellular signal bars, mirroring wifiIconFor's five steps. ModemManager
 // reports percent signal quality on the same 0-100 scale as NM's Wi-Fi
-// SIGNAL, so the bucketing carries over unchanged.
-function wwanIconFor(strength) {
+// SIGNAL, so the bucketing carries over unchanged. A dead modem reports 0,
+// which would draw a misleading one bar, hence the separate alert glyph.
+function wwanIconFor(strength, broken) {
+  if (broken) return wwanAlertIcon()
   var icons = ["󰣽", "󰣴", "󰣶", "󰣸", "󰣺"]
   var index = Math.max(0, Math.min(4, Math.ceil(strength / 20) - 1))
   return icons[index]
@@ -70,6 +130,8 @@ function parseWwanStatus(raw) {
   var status = {
     available: false,
     state: "",
+    failedReason: "",
+    power: "",
     signal: -1,
     tech: "",
     operator: "",
@@ -85,15 +147,19 @@ function parseWwanStatus(raw) {
     if (parts[0] === "wwan" && parts.length >= 7) {
       status.available = true
       status.state = parts[1] || ""
-      status.signal = parts[2] !== "" ? parseInt(parts[2], 10) : -1
-      status.tech = parts[3] || ""
-      status.operator = parts[4] || ""
-      status.radio = parts[5] || ""
+      // ModemManager reports "--" for both of these when they do not apply;
+      // that sentinel must never reach the UI as if it were a value.
+      status.failedReason = normalizeModemField(parts[2])
+      status.power = normalizeModemField(parts[3])
+      status.signal = parts[4] !== "" ? parseInt(parts[4], 10) : -1
+      status.tech = parts[5] || ""
+      status.operator = normalizeModemField(parts[6])
+      status.radio = parts[7] || ""
       // NM names the broadband device by its control netdev (cdc-wdm0), but
       // the IP interface carrying the bearer can differ (wwan0); callers
       // relabel details by netif and act on the device by netdev.
-      status.netdev = parts[6] || ""
-      status.netif = parts[7] || parts[6] || ""
+      status.netdev = parts[8] || ""
+      status.netif = parts[9] || parts[8] || ""
     } else if (parts[0] === "profile" && parts.length >= 4) {
       status.profiles.push({
         name: parts[1] || "",
@@ -426,13 +492,20 @@ var enterpriseConnectScript =
   " || { nmcli connection delete uuid \"$u\" >/dev/null 2>&1; false; }"
 
 // One-shot cellular probe, same shape as enterpriseConnectScript above.
-// mmcli carries modem-wide truth (registration, signal quality, access
-// technology, operator); nmcli carries the radio kill switch and the GSM
-// connection profiles. Emits a `wwan` header line then one `profile` line
-// per profile; prints nothing at all when there is no modem (or no mmcli),
-// which parseWwanStatus reads as "unavailable". Profile lines are split
-// from the right so an escaped colon inside a profile name cannot
-// misalign the UUID/active fields.
+// mmcli carries modem-wide truth (state, failure reason, power, registration,
+// signal quality, access technology, operator); nmcli carries the radio kill
+// switch and the GSM connection profiles. Emits a `wwan` header line then one
+// `profile` line per profile; prints nothing at all when there is no modem (or
+// no mmcli), which parseWwanStatus reads as "unavailable".
+//
+// state-failed-reason is why the modem object is dead: "sim-missing" here is
+// routinely wrong (ModemManager reports it whenever its own QMI init failed,
+// even with a working SIM), so it is surfaced as a reason string and left for
+// the UI to word, not acted on. power-state distinguishes "the radio is off"
+// from "the modem is broken", which otherwise look identical.
+//
+// Profile lines are split from the right so an escaped colon inside a profile
+// name cannot misalign the UUID/active fields.
 var wwanStatusScript =
   "m=$(mmcli -J -m any 2>/dev/null); " +
   "dev=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2 == \"gsm\" { print $1; exit }'); " +
@@ -440,10 +513,10 @@ var wwanStatusScript =
   "radio=$(nmcli -t -f wwan radio 2>/dev/null); " +
   "netif=$(nmcli -g GENERAL.IP-IFACE device show \"$dev\" 2>/dev/null); " +
   "[ -n \"$netif\" ] || netif=\"$dev\"; " +
-  "if [ -n \"$m\" ] && vals=$(printf '%s' \"$m\" | jq -r '[(.modem.generic.state // \"\"), (.modem.generic[\"signal-quality\"].value // -1), (.modem.generic[\"access-technologies\"][0] // \"\"), ((.modem[\"3gpp\"][\"operator-name\"] // .modem[\"3gpp\"][\"operator-code\"]) // \"\")] | @tsv' 2>/dev/null) && [ -n \"$vals\" ]; then " +
+  "if [ -n \"$m\" ] && vals=$(printf '%s' \"$m\" | jq -r '[(.modem.generic.state // \"\"), (.modem.generic[\"state-failed-reason\"] // \"\"), (.modem.generic[\"power-state\"] // \"\"), (.modem.generic[\"signal-quality\"].value // -1), (.modem.generic[\"access-technologies\"][0] // \"\"), ((.modem[\"3gpp\"][\"operator-name\"] // .modem[\"3gpp\"][\"operator-code\"]) // \"\")] | @tsv' 2>/dev/null) && [ -n \"$vals\" ]; then " +
   "printf 'wwan\\t%s\\t%s\\t%s\\t%s\\n' \"$vals\" \"$radio\" \"$dev\" \"$netif\"; " +
   "else " +
-  "printf 'wwan\\t\\t\\t\\t\\t%s\\t%s\\t%s\\n' \"$radio\" \"$dev\" \"$netif\"; fi; " +
+  "printf 'wwan\\t\\t\\t\\t\\t\\t\\t%s\\t%s\\t%s\\n' \"$radio\" \"$dev\" \"$netif\"; fi; " +
   "nmcli -t -f NAME,UUID,ACTIVE,TYPE connection show 2>/dev/null | awk '$0 ~ /:gsm$/ { line=$0; sub(/:gsm$/, \"\", line); active=line; sub(/^.*:/, \"\", active); sub(/:[^:]*$/, \"\", line); uuid=line; sub(/^.*:/, \"\", uuid); sub(/:[^:]*$/, \"\", line); name=line; gsub(/\\\\:/, \":\", name); printf \"profile\\t%s\\t%s\\t%s\\n\", name, uuid, active }'"
 
 // One-shot hotspot probe (omarchy-network-hotspot status): plain key/value
@@ -544,6 +617,9 @@ if (typeof module !== "undefined") {
     parseBandStatus: parseBandStatus,
     decodeIwSsid: decodeIwSsid,
     wwanIconFor: wwanIconFor,
+    wwanAlertIcon: wwanAlertIcon,
+    wwanBroken: wwanBroken,
+    wwanFaultLabel: wwanFaultLabel,
     accessTechLabel: accessTechLabel,
     parseWwanStatus: parseWwanStatus,
     wwanDetail: wwanDetail,

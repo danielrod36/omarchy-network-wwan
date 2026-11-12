@@ -1,0 +1,60 @@
+#!/bin/bash
+
+# omarchy:summary=Repair a wedged cellular modem
+# omarchy:group=network
+# omarchy:name=wwan-recover
+# omarchy:args=[status|recover]
+# omarchy:examples=omarchy-network-wwan status | omarchy-network-wwan recover
+
+# The modem widget can show that the radio is dead, but not fix it: the repair
+# ladder needs root (it restarts ModemManager and power-cycles the module over
+# its AT port). This hands the panel a one-click path to the systemd unit that
+# owns that ladder, and a status read that does not need privileges.
+#
+# The unit itself lives at /usr/local/bin/wwan-recover +
+# /etc/systemd/system/wwan-recover.{service,timer}; the timer already repairs
+# the modem within a few minutes of it wedging. The button exists because
+# waiting is not always acceptable — it starts the same unit right now.
+
+set -euo pipefail
+
+unit="wwan-recover.service"
+timer="wwan-recover.timer"
+
+# Whether the ladder is even installed. A machine without it (this plugin is
+# portable; the unit is host configuration) must not grow a dead button.
+installed() {
+  systemctl list-unit-files "$unit" >/dev/null 2>&1 &&
+    systemctl cat "$unit" >/dev/null 2>&1
+}
+
+status() {
+  if ! installed; then
+    printf 'installed\tno\n'
+    return 0
+  fi
+  printf 'installed\tyes\n'
+  printf 'active\t%s\n' "$(systemctl is-active "$unit" 2>/dev/null || true)"
+  printf 'timer\t%s\n' "$(systemctl is-active "$timer" 2>/dev/null || true)"
+}
+
+recover() {
+  if ! installed; then
+    echo "wwan-recover unit is not installed on this host" >&2
+    return 1
+  fi
+  # --no-block: the ladder takes minutes (a power cycle alone is ~40s) and the
+  # panel polls status; blocking here would freeze the widget's process.
+  # systemctl start on a system unit is permitted to an active session user by
+  # polkit's default allow_active=yes for manage-units.
+  systemctl start --no-block "$unit"
+}
+
+case "${1:-status}" in
+  status) status ;;
+  recover) recover ;;
+  *)
+    echo "usage: $0 [status|recover]" >&2
+    exit 2
+    ;;
+esac

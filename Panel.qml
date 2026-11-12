@@ -96,6 +96,13 @@ Panel {
   // kill switch is toggling. Serializes against itself only.
   property string wwanAction: ""
   property int wwanIndex: -1
+  // True while the repair helper is starting the recovery unit. The unit runs
+  // for minutes, so this only covers the launch; the probe observes the result.
+  property bool wwanRecovering: false
+  // Whether this host has the wwan-recover unit installed at all. Probed once
+  // with the status helper, because a machine without it must not show a
+  // button that cannot do anything.
+  property bool wwanRecoveryAvailable: false
 
   // ---- Wi-Fi hotspot ---------------------------------------------------
   // The share-the-cellular-link switch. One radio cannot be a station and an
@@ -120,6 +127,11 @@ Panel {
   // The hotspot script ships in this plugin's bin/, which is not on the
   // shell's PATH, so it is resolved relative to the plugin directory.
   readonly property string hotspotScript: Qt.resolvedUrl(".").toString().replace("file://", "") + "/bin/omarchy-network-hotspot"
+
+  // Recovery helper for a wedged modem. The repair itself lives in a systemd
+  // unit (it needs root), so this only starts that unit and reports whether it
+  // is installed at all -- a machine without the unit gets no dead button.
+  readonly property string wwanHelperScript: Qt.resolvedUrl(".").toString().replace("file://", "") + "/bin/omarchy-network-wwan"
 
   // Per-row in-flight state. `actionSsid` flips on for the row whose action
   // is currently running so it can render "Connecting…" / "Disconnecting…" /
@@ -309,7 +321,22 @@ Panel {
   }
 
   function wwanIconFor(strength) {
-    return Model.wwanIconFor(strength)
+    return Model.wwanIconFor(strength, wwanBroken)
+  }
+
+  // Hand off to the system unit that owns the repair ladder: it restarts
+  // ModemManager, resets the modem, and power-cycles the module when needed.
+  // Deliberately does not reimplement any of that here -- the ladder needs
+  // root and must not run twice (the timer fires on its own schedule), and
+  // the unit has a lock for exactly that.
+  function recoverWwan() {
+    if (wwanRecovering || !wwanRecoveryAvailable) return
+    wwanRecovering = true
+    wwanRecoverProc.running = true
+  }
+
+  function updateWwanRecoveryStatus(raw) {
+    wwanRecoveryAvailable = Model.parseKeyValue(raw).installed === "yes"
   }
 
   // ---- Wi-Fi hotspot ---------------------------------------------------
@@ -371,6 +398,7 @@ Panel {
     function toggle() { root.toggle() }
     function toggleNetwork() { root.toggleNetwork() }
     function toggleWwan() { root.toggleWwan() }
+    function recoverWwan() { root.recoverWwan() }
     function toggleHotspot() { root.toggleHotspot() }
     // Compat routes for configs that summon the centered cards through the
     // network target; both cards are their own plugins now.
@@ -616,6 +644,11 @@ Panel {
     : (wwan.signal >= 0 ? wwan.signal : -1)
   readonly property bool wwanAvailable: wwan.available
   readonly property var wwanProfiles: wwan.profiles || []
+  // A modem that gave up still has profiles listed and NM may still believe
+  // one is active, so nothing else in the panel catches this. Derived once
+  // here and read everywhere the modem is described or drawn.
+  readonly property bool wwanBroken: Model.wwanBroken(wwan)
+  readonly property string wwanFault: Model.wwanFaultLabel(wwan)
   readonly property var connectedWwanProfile: {
     for (var i = 0; i < wwanProfiles.length; i++) {
       if (wwanProfiles[i] && wwanProfiles[i].active) return wwanProfiles[i]
@@ -623,9 +656,11 @@ Panel {
     return null
   }
   // The hero names the carrier the modem reports; the profile name and a
-  // generic label are fallbacks for modems that do not expose one.
+  // generic label are fallbacks for modems that do not expose one. A broken
+  // modem usually reports no operator, so the fallback chain has to stop at a
+  // profile name that would otherwise read as a healthy connection.
   readonly property string wwanTitle: wwan.operator
-    || (connectedWwanProfile ? connectedWwanProfile.name : "")
+    || (wwanBroken ? "" : (connectedWwanProfile ? connectedWwanProfile.name : ""))
     || "Cellular"
 
   function copyToClipboard(value) {
@@ -644,7 +679,7 @@ Panel {
   }, connectivityChecksEnabled)
   readonly property bool hasCaptivePortal: connectivity === "portal"
   readonly property bool restricted: hasCaptivePortal || connectivity === "limited"
-  readonly property string icon: Model.connectionIcon(kind, signalStrength, connectivity)
+  readonly property string icon: Model.connectionIcon(kind, signalStrength, connectivity, wwanBroken)
   readonly property string connectionKey: kind === "wifi" && wifiDevice && connectedWifiNetwork
     ? kind + ":" + wifiDevice.name + ":" + connectedWifiNetwork.name
     : (kind === "wwan" && wwan.netdev ? kind + ":" + wwan.netdev
@@ -1062,7 +1097,10 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  Component.onCompleted: refresh()
+  Component.onCompleted: {
+    refresh()
+    wwanRecoveryProbe.running = true
+  }
 
   // Pulls everything we want about the active route's interface in one shot.
   Process {
@@ -1154,6 +1192,32 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.updateWwan(text)
+    }
+  }
+
+  // Whether this host can repair the modem at all. Probed once at startup: the
+  // unit is host configuration, and a plugin copied to another machine must
+  // not grow a button whose unit does not exist.
+  Process {
+    id: wwanRecoveryProbe
+    command: [root.wwanHelperScript, "status"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.updateWwanRecoveryStatus(text)
+    }
+  }
+
+  // Launch only. systemctl start returns immediately (the helper passes
+  // --no-block) because the ladder takes minutes; the cellular poll reports
+  // the outcome, so this just clears the button's busy state.
+  Process {
+    id: wwanRecoverProc
+    command: [root.wwanHelperScript, "recover"]
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: {
+      root.wwanRecovering = false
+      if (!wwanProc.running) wwanProc.running = true
     }
   }
 
@@ -1312,10 +1376,11 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.icon
-    active: root.restricted
+    active: root.restricted || root.wwanBroken
     tooltipText: root.hasCaptivePortal ? "Sign in to this network"
       : (root.hotspotActive ? "Sharing " + (root.hotspotEgress() || "no uplink")
-      : (root.restricted ? "Limited internet access" : ""))
+      : (root.wwanBroken ? root.wwanFault
+      : (root.restricted ? "Limited internet access" : "")))
 
     onPressed: function(b) {
       if (root.opened) root.close()
@@ -1642,6 +1707,11 @@ Panel {
                 return ""
               }
               if (root.info.type === "ethernet") return root.connectionPhrase.toUpperCase()
+              // Only when the modem is the thing this hero describes; with Wi-Fi
+              // also up the hero belongs to Wi-Fi and the cellular banner in the
+              // body carries the fault instead.
+              if (root.wwanBroken && (root.kind === "wwan" || root.info.type === "wwan"))
+                return root.wwanFault.toUpperCase()
               if (root.info.type === "wwan") return root.connectionPhrase.toUpperCase()
               if (root.kind === "disconnected") return "NOT CONNECTED"
               return ""
@@ -2073,6 +2143,40 @@ Panel {
           text: "CELLULAR"
           foreground: root.bar.foreground
           fontFamily: root.bar.fontFamily
+        }
+
+        // A wedged modem keeps its profile row and NM may still call that
+        // profile active, so without this the section looks normal while the
+        // radio is dead. Say what is wrong and offer the repair, instead of
+        // leaving the user to read a 1-bar icon as bad reception.
+        Text {
+          width: parent.width
+          visible: root.wwanBroken
+          textFormat: Text.PlainText
+          text: root.wwanFault
+          wrapMode: Text.WordWrap
+          color: root.bar.urgent
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Button {
+          visible: root.wwanBroken && root.wwanRecoveryAvailable
+          width: parent.width
+          text: root.wwanRecovering ? "Restarting modem…" : "Restart modem"
+          iconText: Model.wwanAlertIcon()
+          foreground: root.bar.foreground
+          fontFamily: root.bar.fontFamily
+          verticalPadding: Style.space(8)
+          bordered: true
+          enabled: !root.wwanRecovering
+          hasCursor: root.cursorActive && root.focusSection === "cellular" && !root.wwanRecovering
+          onHovered: function(on) {
+            if (!on) return
+            root.cursorActive = true
+            root.focusSection = "cellular"
+          }
+          onClicked: root.recoverWwan()
         }
 
         Repeater {
@@ -2588,6 +2692,9 @@ Panel {
       if (root.wwanAction === "radio") return ""
       if (isBusy && root.wwanAction === "device") return "Disconnecting…"
       if (isBusy) return "Connecting…"
+      // Checked before isConnected: NM keeps the profile active while the
+      // modem behind it is dead, so "Connected" here would be a lie.
+      if (root.wwanBroken) return root.wwanRecovering ? "Restarting modem…" : root.wwanFault
       if (isConnected) return "Connected"
       if (root.wwan.radio === "disabled") return "Radio off"
       if (root.wwan.state === "registered") return "Registered"
@@ -2596,6 +2703,7 @@ Panel {
     }
 
     readonly property color statusColor: {
+      if (root.wwanBroken) return root.bar.urgent
       if (isBusy || isConnected) return root.bar.foreground
       return Qt.darker(root.bar.foreground, 1.5)
     }
