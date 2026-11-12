@@ -22,6 +22,35 @@ service (Quickshell cannot see modems, so there is nothing to bind to):
 - Throughput/ping stats keep working: they ride the existing
   `omarchy-network-status` pipeline for whatever interface is routed
 
+### When the modem wedges
+
+A dead modem used to be indistinguishable from a healthy one with bad
+reception: ModemManager reports signal `0` (one bar), often no operator, and
+keeps the GSM profile `ACTIVE` even though the radio behind it is gone. The
+panel now reads `modem.generic.state` and `power-state` and says so instead —
+a red banner, an alert glyph in place of the signal bars, an urgent bar pill,
+and a fault line in the hero.
+
+Three states are treated as faults because none recover on their own:
+
+| state | meaning |
+| --- | --- |
+| `failed` | ModemManager gave up after one bad init and never retries |
+| `enabling` + `power: off` | a flap that never settles (enable is refused) |
+| `disabled` + radio on | the user left the radio on; nothing will bring it back |
+
+`searching`, and `enabling` whose power state is already `on`, stay silent —
+that is what a normal resume looks like.
+
+**Restart modem** starts the `wwan-recover` system unit, which owns the rooted
+repair ladder (ModemManager restart → QMI reset → `AT+QPOWD=0` module power
+cycle). The button only appears when that unit exists, so the plugin stays
+portable. The unit and its 5-minute timer are host configuration, not part of
+this plugin:
+
+- `/usr/local/bin/wwan-recover`
+- `/etc/systemd/system/wwan-recover.{service,timer}`
+
 Profiles are created once with `nmcli` (`nmcli connection add type gsm …`);
 the panel connects and disconnects them but never edits APN or SIM settings.
 
