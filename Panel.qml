@@ -1082,6 +1082,55 @@ Panel {
     return Model.wifiSectionTitle(wifiNetworks, index, Commons.I18n.t)
   }
 
+  // Nearby Wi-Fi rows plus a SAVED NETWORKS tail inside one scrollable list,
+  // so browsing saved profiles never pushes the popup past the screen.
+  function buildWifiListModel() {
+    var out = []
+    var nets = root.wifiNetworks || []
+    for (var i = 0; i < nets.length; i++) {
+      var title = root.wifiSectionTitle(i)
+      if (title !== "") out.push({ kind: "header", title: title, isSavedHeader: false })
+      out.push({ kind: "wifi", net: nets[i], wifiIndex: i, savedIndex: -1 })
+    }
+    var saved = root.savedWifiProfiles || []
+    if (root.wifiStationAvailable && saved.length > 0) {
+      out.push({ kind: "header", title: "SAVED NETWORKS", isSavedHeader: true })
+      for (var j = 0; j < saved.length; j++) {
+        out.push({ kind: "saved", profile: saved[j], wifiIndex: -1, savedIndex: j })
+      }
+    }
+    return out
+  }
+
+  function networkListItem() {
+    // ListView lives inside KeyboardPanel's `content` component scope, so
+    // root functions reach it through loadedContent rather than by id.
+    var content = panel.loadedContent
+    return content ? content.networkListItem : null
+  }
+
+  function selectionDelegateIndex() {
+    var lv = root.networkListItem()
+    var list = lv ? lv.model : null
+    if (!list || list.length === undefined) return -1
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i]
+      if (!e) continue
+      if (root.focusSection === "wifi" && e.kind === "wifi" && e.wifiIndex === root.selectedIndex) return i
+      if (root.focusSection === "saved" && e.kind === "saved" && e.savedIndex === root.savedIndex) return i
+    }
+    return -1
+  }
+
+  function revealSelectionInList() {
+    var lv = root.networkListItem()
+    if (!lv || !lv.visible) return
+    var idx = root.selectionDelegateIndex()
+    if (idx >= 0) lv.positionViewAtIndex(idx, ListView.Contain)
+  }
+
+  onFocusSectionChanged: Qt.callLater(revealSelectionInList)
+
   function wifiIconFor(strength) {
     return Model.wifiIconFor(strength)
   }
@@ -1826,6 +1875,7 @@ Panel {
     content: PanelKeyCatcher {
       id: keyCatcher
       property alias heroMeta: heroMeta
+      property alias networkListItem: networkList
       implicitHeight: column.implicitHeight
       anchors.fill: parent
       // Freeze the cursor model while the inline password prompt is open;
@@ -2627,7 +2677,18 @@ Panel {
         id: networkList
         visible: root.wifiStationAvailable
         width: parent.width
-        height: Math.min(contentHeight, Style.space(252))
+        // Fit the remaining card height below this list so its bottom never
+        // runs under the popup card (fittedContentHeight clamps the card
+        // without an outer scroller, so children past it would be clipped).
+        height: {
+          var cap = Style.space(235)
+          var avail = panel.availableCardHeight || 0
+          if (avail > 0) {
+            var topY = networkList.mapToItem(panel.loadedContent, 0, 0).y
+            cap = Math.min(cap, Math.max(Style.space(80), avail - topY - Style.space(20)))
+          }
+          return Math.min(contentHeight, cap)
+        }
         spacing: Style.space(4)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
@@ -2635,26 +2696,26 @@ Panel {
 
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-        model: root.wifiStationAvailable ? root.wifiNetworks : []
-        currentIndex: root.selectedIndex
+        model: root.wifiStationAvailable ? root.buildWifiListModel() : []
+        currentIndex: root.selectionDelegateIndex()
         onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+        onCountChanged: Qt.callLater(root.revealSelectionInList)
 
-        // Wrapper takes the required props from ListView's delegate context
-        // (which doesn't bind into nested `component` declarations like
-        // NetworkRow) and passes them down explicitly.
+        // Wrapper takes modelData from ListView's delegate context and hands
+        // the matching row type to NetworkRow or SavedProfileRow (nested
+        // component declarations don't bind required context properties).
         delegate: Item {
           required property var modelData
           required property int index
-          readonly property string sectionTitle: root.wifiSectionTitle(index)
+          readonly property bool isHeader: modelData && modelData.kind === "header"
+          readonly property bool isWifi: modelData && modelData.kind === "wifi"
+          readonly property bool isSaved: modelData && modelData.kind === "saved"
           width: ListView.view.width
           height: delegateColumn.implicitHeight
 
-          // Opening the passphrase prompt grows the row, which can push the
-          // field below the list's clip on the bottom rows; scroll it in.
-          function revealPrompt() {
-            if (row.isPasswordOpen) networkList.positionViewAtIndex(index, ListView.Contain)
+          onHeightChanged: {
+            if (row.isPasswordOpen || isSaved) Qt.callLater(root.revealSelectionInList)
           }
-          onHeightChanged: if (row.isPasswordOpen) Qt.callLater(revealPrompt)
 
           Column {
             id: delegateColumn
@@ -2662,11 +2723,11 @@ Panel {
             spacing: Style.space(4)
             // A header that follows rows needs air above it, or it reads as
             // a caption for the row it sits under.
-            topPadding: index > 0 && sectionTitle !== "" ? Style.space(8) : 0
+            topPadding: index > 0 && isHeader ? Style.space(8) : 0
 
             PanelSectionHeader {
-              visible: sectionTitle !== ""
-              text: sectionTitle
+              visible: isHeader
+              text: isHeader ? modelData.title : ""
               foreground: root.bar.foreground
               fontFamily: root.bar.fontFamily
               height: visible ? implicitHeight : 0
@@ -2674,47 +2735,21 @@ Panel {
 
             NetworkRow {
               id: row
+              visible: isWifi
               width: parent.width
-              net: modelData
-              index: parent.parent.index
+              net: isWifi ? modelData.net : null
+              index: isWifi ? modelData.wifiIndex : -1
+              height: visible ? implicitHeight : 0
+            }
+
+            SavedProfileRow {
+              visible: isSaved
+              width: parent.width
+              profile: isSaved ? modelData.profile : null
+              slotIndex: isSaved ? modelData.savedIndex : -1
+              height: visible ? implicitHeight : 0
             }
           }
-        }
-      }
-
-      // Every saved Wi-Fi profile from NetworkManager — including ones out
-      // of range — with an always-visible Forget button. Handy for clearing
-      // one-off networks (printers, hotspots) you never want to auto-join.
-      PanelSeparator {
-        visible: root.wifiStationAvailable && root.savedWifiProfiles.length > 0
-        foreground: root.bar.foreground
-      }
-
-      PanelSectionHeader {
-        visible: root.wifiStationAvailable && root.savedWifiProfiles.length > 0
-        text: "SAVED NETWORKS"
-        foreground: root.bar.foreground
-        fontFamily: root.bar.fontFamily
-      }
-
-      ListView {
-        id: savedNetworkList
-        visible: root.wifiStationAvailable && root.savedWifiProfiles.length > 0
-        width: parent.width
-        height: Math.min(contentHeight, Style.space(180))
-        spacing: Style.space(4)
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        interactive: contentHeight > height
-        model: root.savedWifiProfiles
-        currentIndex: root.focusSection === "saved" ? root.savedIndex : -1
-        onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
-
-        delegate: SavedProfileRow {
-          required property var modelData
-          required property int index
-          profile: modelData
-          slotIndex: index
         }
       }
     }
@@ -2808,6 +2843,7 @@ Panel {
     hasCursor: root.cursorActive && isSelected
     foreground: root.bar.foreground
     fill: root.hoverFill
+    implicitHeight: Math.max(sinfo.implicitHeight, sforget.implicitHeight) + Style.spacing.rowPaddingX
 
     MouseArea {
       id: srowMouse
