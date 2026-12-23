@@ -571,8 +571,40 @@ function requiresCredentials(security, openSecurity, oweSecurity) {
   return security !== openSecurity && security !== oweSecurity
 }
 
-function canForgetNetwork(network) {
-  return !!(network && network.known && !network.connected)
+function savedProfilesForSsid(profiles, ssid) {
+  var out = []
+  var list = Array.isArray(profiles) ? profiles : []
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i]
+    if (p && String(p.ssid || "") === String(ssid || "")) out.push(p)
+  }
+  return out
+}
+
+function sortSavedProfiles(profiles) {
+  var list = Array.isArray(profiles) ? profiles.slice() : []
+  list.sort(function(a, b) {
+    var aa = a && a.active ? 1 : 0
+    var bb = b && b.active ? 1 : 0
+    if (aa !== bb) return bb - aa
+    var an = String((a && (a.name || a.ssid)) || "").toLowerCase()
+    var bn = String((b && (b.name || b.ssid)) || "").toLowerCase()
+    if (an < bn) return -1
+    if (an > bn) return 1
+    return String((a && a.uuid) || "").localeCompare(String((b && b.uuid) || ""))
+  })
+  return list
+}
+
+// `savedProfiles` (from `omarchy-network-wifi list --known --json`) is more
+// truthful than Quickshell's network.known flag: NM profiles like
+// DIRECT-yhDCP-* are saved in NetworkManager even when Quickshell files the
+// AP under "Other networks". Fall back to network.known when callers have
+// no profile list.
+function canForgetNetwork(network, savedProfiles) {
+  if (!network || network.connected) return false
+  if (Array.isArray(savedProfiles)) return savedProfilesForSsid(savedProfiles, network.ssid).length > 0
+  return !!network.known
 }
 
 // One-shot cellular probe.
@@ -729,6 +761,8 @@ if (typeof module !== "undefined") {
     sortWifiRows: sortWifiRows,
     wifiSectionTitle: wifiSectionTitle,
     requiresCredentials: requiresCredentials,
+    savedProfilesForSsid: savedProfilesForSsid,
+    sortSavedProfiles: sortSavedProfiles,
     canForgetNetwork: canForgetNetwork,
     networkFailureReason: networkFailureReason,
     shouldRepromptPassphrase: shouldRepromptPassphrase

@@ -75,6 +75,10 @@ Panel {
   readonly property string wifiStateKey: Model.wifiStateKey(wifiNetworkObjects)
   readonly property var connectedWifiNetwork: findConnectedWifiNetwork()
   property var wifiNetworks: []
+  // All Wi-Fi profiles saved in NetworkManager (including ones not currently
+  // in range), straight from `omarchy-network-wifi list --known --json`.
+  // Quickshell's WifiNetwork.known alone misses profiles like DIRECT-*.
+  property var savedWifiProfiles: []
   property bool scanning: false
   property bool wifiStationAvailable: false
   property string dnsProvider: ""
@@ -181,6 +185,14 @@ Panel {
 
   // Index into `wifiNetworks` for keyboard navigation. -1 = no selection.
   property int selectedIndex: -1
+  // Index into `savedWifiProfiles` while focusSection === "saved".
+  property int savedIndex: -1
+  onSavedWifiProfilesChanged: {
+    if (savedIndex >= savedWifiProfiles.length) savedIndex = savedWifiProfiles.length - 1
+    if (savedWifiProfiles.length === 0) {
+      if (focusSection === "saved") focusSection = wifiNetworks.length > 0 ? "wifi" : "dns"
+    } else if (focusSection === "saved" && savedIndex < 0) savedIndex = 0
+  }
   // The network under the cursor when the rows were last rebuilt, so the
   // cursor follows it when a state change re-sorts the list.
   // null rather than "", which is a hidden network's SSID.
@@ -635,7 +647,16 @@ Panel {
   }
 
   function canForgetNetwork(net) {
-    return Model.canForgetNetwork(net)
+    return Model.canForgetNetwork(net, root.savedWifiProfiles)
+  }
+
+  function savedProfileForSsid(ssid) {
+    var matches = Model.savedProfilesForSsid(root.savedWifiProfiles, ssid)
+    if (matches.length === 0) return null
+    for (var i = 0; i < matches.length; i++) {
+      if (matches[i].active) return matches[i]
+    }
+    return matches[0]
   }
 
   function canShareNetwork(net) {
@@ -894,6 +915,7 @@ Panel {
     }
     if (!wwanProc.running) wwanProc.running = true
     if (!hotspotProc.running) hotspotProc.running = true
+    refreshSavedWifi()
     // A closed panel has no nearby-network list to fill, and bare refresh()
     // reaches here from action completion, timeouts and construction.
     if (opened && wifiDevice) {
@@ -1232,7 +1254,36 @@ Panel {
     if (actionKind === "" || actionSsid !== (network.name || "")) return
     if (actionKind === "connect" && network.connected) clearNetworkAction()
     else if (actionKind === "disconnect" && !network.connected && !network.stateChanging) clearNetworkAction()
-    else if (actionKind === "forget" && !network.known && !network.stateChanging) clearNetworkAction()
+    // "forget" completion is owned by wifiAction.onExited (and actionTimeout).
+  }
+
+  Process {
+    id: savedWifiProc
+    command: ["omarchy-network-wifi", "list", "--known", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var parsed = JSON.parse(text || "[]")
+          root.savedWifiProfiles = Model.sortSavedProfiles(Array.isArray(parsed) ? parsed : [])
+        } catch (e) {
+          // Keep the previous snapshot on malformed output.
+        }
+      }
+    }
+  }
+
+  function refreshSavedWifi() {
+    if (!savedWifiProc.running) savedWifiProc.running = true
+  }
+
+  function forgetFocusedOrSelected() {
+    if (root.busy || root.passwordSsid !== "" || !root.cursorActive) return
+    if (root.focusSection === "wifi" && root.selectedIndex >= 0 && root.selectedIndex < root.wifiNetworks.length) {
+      root.forget(root.wifiNetworks[root.selectedIndex])
+    } else if (root.focusSection === "saved" && root.savedIndex >= 0 && root.savedIndex < root.savedWifiProfiles.length) {
+      root.forgetSavedProfile(root.savedWifiProfiles[root.savedIndex])
+    }
   }
 
   function runWifiCli(ssid, command, secret) {
@@ -1297,6 +1348,7 @@ Panel {
     }
     onExited: function(exitCode) {
       var ssid = targetSsid
+      var wasForget = root.actionKind === "forget" && root.actionSsid === targetSsid
       var wasTimedOut = timedOut
       var errText = String(wifiActionStderr.text || "").trim()
       targetSsid = ""
@@ -1306,6 +1358,27 @@ Panel {
       if (wasTimedOut) {
         actionCancelFallback.stop()
         root.finishActionTimeout()
+        return
+      }
+      // Forgetting is resolved by the CLI process itself (it exits once
+      // nmcli has deleted the profile) rather than by watching Quickshell's
+      // network.known flag, which may already be false.
+      if (wasForget) {
+        actionTimeout.stop()
+        actionCancelFallback.stop()
+        wifiActionFailDelay.stop()
+        if (exitCode === 0) {
+          root.clearNetworkAction()
+          root.refreshSavedWifi()
+        } else {
+          root.actionSsid = ""
+          root.actionKind = ""
+          root.failureSsid = ssid
+          root.failureKind = "forget"
+          root.failureReason = errText !== "" ? errText : Commons.I18n.t("network.failed")
+          root.refreshSavedWifi()
+          root.refresh()
+        }
         return
       }
       if (exitCode !== 0 && root.actionKind !== "" && root.actionSsid === ssid) {
@@ -1366,9 +1439,27 @@ Panel {
   }
 
   function forget(net) {
-    runNetworkAction("forget", net ? networkForSsid(net.ssid) : null, function(network) {
-      runWifiCli(network.name || "", ["omarchy-network-wifi", "forget", "--ssid", "--", network.name])
-    })
+    if (!net || net.connected) return
+    var profile = savedProfileForSsid(net.ssid)
+    if (profile) forgetSavedProfile(profile)
+  }
+
+  // Deletes exactly one NM profile by UUID, never every profile sharing an
+  // SSID (e.g. "1618-5G" and "1618-5G 1" are distinct profiles). Refuses to
+  // delete the active profile so forgetting never drops the live link.
+  function forgetSavedProfile(profile) {
+    if (busy || wifiAction.running || !profile || !profile.uuid || profile.active) return
+    actionTimeout.stop()
+    actionCancelFallback.stop()
+    wifiActionFailDelay.stop()
+    failureSsid = ""
+    failureReason = ""
+    failureKind = ""
+    switchingNetwork = false
+    actionSsid = String(profile.ssid || profile.name || "")
+    actionKind = "forget"
+    runWifiCli(actionSsid, ["omarchy-network-wifi", "forget", "--", profile.uuid])
+    actionTimeout.restart()
   }
 
   implicitWidth: button.implicitWidth
@@ -1829,6 +1920,23 @@ Panel {
             } else if (root.wifiNetworks.length > 0) {
               root.focusSection = "wifi"
               if (root.selectedIndex < 0) root.selectedIndex = 0
+            } else if (root.savedWifiProfiles.length > 0) {
+              root.focusSection = "saved"
+              root.savedIndex = 0
+            }
+          } else if (root.focusSection === "saved") {
+            // Saved profiles section: k past its first row returns to the
+            // bottom of the nearby-network list; j stops at the last row.
+            if (dy < 0 && root.savedIndex <= 0) {
+              if (root.wifiNetworks.length > 0) {
+                root.focusSection = "wifi"
+                root.selectedIndex = root.wifiNetworks.length - 1
+                root.wifiActionFocused = false
+              } else {
+                root.focusSection = "dns"
+              }
+            } else {
+              root.savedIndex = Math.max(0, Math.min(root.savedWifiProfiles.length - 1, root.savedIndex + dy))
             }
           } else {  // wifi
             // k from the top row escapes back up to the cellular list when
@@ -1842,8 +1950,13 @@ Panel {
                 root.focusSection = "dns"
               }
               root.wifiActionFocused = false
+            } else if (dy > 0 && root.selectedIndex >= root.wifiNetworks.length - 1
+                       && root.savedWifiProfiles.length > 0) {
+              root.focusSection = "saved"
+              root.savedIndex = 0
+            } else {
+              root.selectByDelta(dy)
             }
-            else root.selectByDelta(dy)
           }
         }
         if (dx !== 0) {
@@ -1861,7 +1974,10 @@ Panel {
           else if (root.focusSection === "dns") root.activateDns()
           else if (root.focusSection === "hotspot") root.showHotspotQr()
           else if (root.focusSection === "cellular") root.activateWwanSelected()
-          else root.activateSelected()
+          else if (root.focusSection === "saved") {
+            if (root.savedIndex >= 0 && root.savedIndex < root.savedWifiProfiles.length)
+              root.forgetSavedProfile(root.savedWifiProfiles[root.savedIndex])
+          } else root.activateSelected()
         }
       }
       onCloseRequested: root.close()
@@ -1869,6 +1985,7 @@ Panel {
       onTextKey: function(t) {
         if (t === "r" || t === "R") root.refresh()
         else if (t === "w" || t === "W") root.toggleNetwork()
+        else if (t === "f" || t === "F") root.forgetFocusedOrSelected()
       }
 
     Column {
@@ -2564,6 +2681,42 @@ Panel {
           }
         }
       }
+
+      // Every saved Wi-Fi profile from NetworkManager — including ones out
+      // of range — with an always-visible Forget button. Handy for clearing
+      // one-off networks (printers, hotspots) you never want to auto-join.
+      PanelSeparator {
+        visible: root.wifiStationAvailable && root.savedWifiProfiles.length > 0
+        foreground: root.bar.foreground
+      }
+
+      PanelSectionHeader {
+        visible: root.wifiStationAvailable && root.savedWifiProfiles.length > 0
+        text: "SAVED NETWORKS"
+        foreground: root.bar.foreground
+        fontFamily: root.bar.fontFamily
+      }
+
+      ListView {
+        id: savedNetworkList
+        visible: root.wifiStationAvailable && root.savedWifiProfiles.length > 0
+        width: parent.width
+        height: Math.min(contentHeight, Style.space(180))
+        spacing: Style.space(4)
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+        model: root.savedWifiProfiles
+        currentIndex: root.focusSection === "saved" ? root.savedIndex : -1
+        onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+
+        delegate: SavedProfileRow {
+          required property var modelData
+          required property int index
+          profile: modelData
+          slotIndex: index
+        }
+      }
     }
     }
   }
@@ -2632,6 +2785,105 @@ Panel {
     }
   }
 
+  // One saved Wi-Fi profile row in the SAVED NETWORKS list.
+  component SavedProfileRow: CursorSurface {
+    id: srow
+    required property var profile
+    required property int slotIndex
+
+    readonly property bool isActiveProfile: !!(profile && profile.active)
+    readonly property bool isBusy: root.actionKind === "forget" && !!profile
+      && root.actionSsid === String(profile.ssid || profile.name || "")
+    readonly property bool isFailed: root.failureKind === "forget" && root.failureSsid !== "" && !!profile
+      && root.failureSsid === String(profile.ssid || profile.name || "")
+    readonly property bool isSelected: root.focusSection === "saved" && root.savedIndex === slotIndex
+    readonly property string statusText: {
+      if (isBusy) return Commons.I18n.t("network.forgetting")
+      if (isFailed) return root.failureReason || Commons.I18n.t("network.failed")
+      if (isActiveProfile) return "In use — disconnect before forgetting"
+      if (profile && profile.ssid && profile.ssid !== profile.name) return "SSID: " + profile.ssid
+      return ""
+    }
+
+    hasCursor: root.cursorActive && isSelected
+    foreground: root.bar.foreground
+    fill: root.hoverFill
+
+    MouseArea {
+      id: srowMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      acceptedButtons: Qt.LeftButton
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: if (containsMouse) {
+        root.cursorActive = true
+        root.focusSection = "saved"
+        root.savedIndex = srow.slotIndex
+      }
+      onClicked: {
+        root.cursorActive = true
+        root.focusSection = "saved"
+        root.savedIndex = srow.slotIndex
+        if (!srow.isActiveProfile) root.forgetSavedProfile(srow.profile)
+      }
+    }
+
+    Item {
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      implicitHeight: Math.max(sinfo.implicitHeight, sforget.implicitHeight) + Style.spacing.rowPaddingX
+
+      Column {
+        id: sinfo
+        spacing: Style.space(1)
+        anchors.left: parent.left
+        anchors.right: sforget.visible ? sforget.left : parent.right
+        anchors.rightMargin: sforget.visible ? Style.space(8) : 0
+        anchors.verticalCenter: parent.verticalCenter
+
+        Text {
+          textFormat: Text.PlainText
+          text: srow.profile ? (srow.profile.name || srow.profile.ssid || "") : ""
+          color: root.bar.foreground
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.body
+          elide: Text.ElideRight
+          width: parent.width
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: srow.statusText
+          color: srow.isFailed ? root.bar.urgent : Qt.darker(root.bar.foreground, 1.5)
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+          width: parent.width
+          visible: text !== ""
+          height: visible ? implicitHeight : 0
+        }
+      }
+
+      Button {
+        id: sforget
+        visible: !srow.isActiveProfile
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: "Forget"
+        fontSize: Style.font.bodySmall
+        foreground: root.bar.urgent
+        fontFamily: root.bar.fontFamily
+        horizontalPadding: Style.spacing.controlPaddingX
+        verticalPadding: Style.space(2)
+        bordered: true
+        enabled: !root.busy
+        onClicked: root.forgetSavedProfile(srow.profile)
+      }
+    }
+  }
+
   // A single Wi-Fi network entry. Collapses to a one-line pill normally;
   // expands inline to a passphrase prompt when the user picks a network that
   // requires credentials we do not have. Clicking a connected row
@@ -2650,7 +2902,10 @@ Panel {
     readonly property bool canForget: root.canForgetNetwork(net)
     readonly property bool isSelected: root.focusSection === "wifi" && root.selectedIndex === index
     readonly property bool forgetFocused: isSelected && root.wifiActionFocused && canForget
-    readonly property bool forgetVisible: canForget && (!requiresCredentials || forgetFocused || rightMouse.containsMouse)
+    // Hovering anywhere on the row reveals Forget (not just hovering the
+    // 22px lock icon), so the affordance is actually discoverable.
+    readonly property bool forgetVisible: canForget
+      && (rowMouse.containsMouse || forgetFocused || (!requiresCredentials && rightMouse.containsMouse))
 
     hasCursor: root.cursorActive && isSelected && !root.wifiActionFocused
     current: isConnected
