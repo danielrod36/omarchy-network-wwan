@@ -112,26 +112,28 @@ This repository is the plugin directory itself; the layout mirrors upstream:
 
 ```
 manifest.json   # id: daniel.network (renamed from omarchy.network)
-bin/            # omarchy-network-hotspot: the AP state machine
+bin/            # omarchy-network-hotspot (AP state machine) and omarchy-network-wwan
 
 Model.js        # pure logic: probe scripts, parsers, icons, labels
 Panel.qml       # bar widget + popup panel
 ```
 
-Offered upstream as [omacom/omarchy#10722](https://github.com/omacom/omarchy/pull/10722);
-HEAD tracks that branch (rebased onto quattro's captive-portal rework).
-Once merged there, this clone can be retired in favour of the stock widget.
+Offered upstream as [omacom/omarchy#10722](https://github.com/omacom/omarchy/pull/10722)
+(the PR branch there is still the older two-commit WWAN proposal; `main` here
+also carries hotspot sharing and wedged-modem reporting). Once merged, this
+clone can be retired in favour of the stock widget.
 
 ## Tracking upstream
 
-The first commit of this repo is the stock plugin (omarchy 4.0.2), the second
-is the `omarchy plugin clone` rename, and everything after is the cellular
-feature. To pick up upstream changes:
+`main` is rebased onto upstream `quattro` (`30b046fdd`, December 2026), which
+adds i18n formatting, `omarchy-network-wifi` CLI routing, the captive-portal
+helper, OWE strength fallback, Wi-Fi row sync and the revealable passphrase
+prompt. To compare against upstream movement:
 
 ```bash
-git remote add omarchy https://github.com/basecamp/omarchy.git
-git fetch omarchy
-git diff HEAD omarchy/main -- shell/plugins/panels/network  # upstream movement
+git remote add omarchy https://github.com/omacom/omarchy.git
+git fetch omarchy quattro
+git diff HEAD:Model.js omarchy/quattro:shell/plugins/panels/network/Model.js
 ```
 
 The feature is also offered upstream; once merged there, this clone can be
