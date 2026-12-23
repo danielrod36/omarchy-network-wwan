@@ -163,8 +163,8 @@ function accessTechLabel(tech) {
   return ""
 }
 
-// Output of the wwan probe script (wwanStatusScript): one tab-separated
-// `wwan` header line followed by one `profile` line per GSM connection
+// Output of the wwan probe script (wwanStatusScript): one 10-field `wwan`
+// header line per modem followed by one `profile` line per GSM connection
 // profile. Empty input means no modem (or no mmcli) -- the panel then
 // reports cellular as simply unavailable.
 function parseWwanStatus(raw) {
@@ -179,39 +179,92 @@ function parseWwanStatus(raw) {
     radio: "",
     netdev: "",
     netif: "",
+    modems: [],
     profiles: []
   }
   var lines = String(raw || "").replace(/\r?\n+$/, "").split("\n")
 
   for (var i = 0; i < lines.length; i++) {
     var parts = lines[i].split("\t")
-    if (parts[0] === "wwan" && parts.length >= 7) {
+    if (parts[0] === "wwan" && parts.length >= 10) {
       status.available = true
-      status.state = parts[1] || ""
-      // ModemManager reports "--" for both of these when they do not apply;
-      // that sentinel must never reach the UI as if it were a value.
-      status.failedReason = normalizeModemField(parts[2])
-      status.power = normalizeModemField(parts[3])
-      status.signal = parts[4] !== "" ? parseInt(parts[4], 10) : -1
-      status.tech = parts[5] || ""
-      status.operator = normalizeModemField(parts[6])
-      status.radio = parts[7] || ""
       // NM names the broadband device by its control netdev (cdc-wdm0), but
       // the IP interface carrying the bearer can differ (wwan0); callers
       // relabel details by netif and act on the device by netdev.
-      status.netdev = parts[8] || ""
-      status.netif = parts[9] || parts[8] || ""
+      status.modems.push({
+        state: parts[1] || "",
+        failedReason: normalizeModemField(parts[2]),
+        power: normalizeModemField(parts[3]),
+        signal: parts[4] !== "" ? parseInt(parts[4], 10) : -1,
+        tech: parts[5] || "",
+        operator: normalizeModemField(parts[6]),
+        radio: parts[7] || "",
+        netdev: parts[8] || "",
+        netif: parts[9] || parts[8] || ""
+      })
     } else if (parts[0] === "profile" && parts.length >= 4) {
       status.profiles.push({
         name: parts[1] || "",
         uuid: parts[2] || "",
-        active: parts[3] === "yes"
+        active: parts[3] === "yes",
+        device: parts[4] || ""
       })
     }
   }
 
   status.profiles.sort(function(a, b) { return a.active === b.active ? 0 : (a.active ? -1 : 1) })
+
+  // Mirror one modem into the top-level fields for single-modem callers: the
+  // modem holding an active profile wins, then a connected modem, then the
+  // first header. Profiles carry their own device for per-modem actions.
+  var primary = null
+  for (var m = 0; m < status.modems.length && !primary; m++) {
+    var cand = status.modems[m]
+    for (var p = 0; p < status.profiles.length; p++) {
+      if (status.profiles[p].active && (status.profiles[p].device === cand.netdev || status.profiles[p].device === cand.netif)) {
+        primary = cand
+        break
+      }
+    }
+  }
+  if (!primary) {
+    for (var c = 0; c < status.modems.length; c++) {
+      if (wwanBroken(status.modems[c])) { primary = status.modems[c]; break }
+    }
+  }
+  if (!primary) {
+    for (var c = 0; c < status.modems.length; c++) {
+      if (status.modems[c].state === "connected") { primary = status.modems[c]; break }
+    }
+  }
+  if (!primary && status.modems.length > 0) primary = status.modems[0]
+  if (primary) {
+    status.state = primary.state
+    status.failedReason = primary.failedReason
+    status.power = primary.power
+    status.signal = primary.signal
+    status.tech = primary.tech
+    status.operator = primary.operator
+    status.radio = primary.radio
+    status.netdev = primary.netdev
+    status.netif = primary.netif
+  }
   return status
+}
+
+// The modem whose bearer/control interface is `iface`, or null. Used to
+// relabel the routed interface even when a secondary modem carries it.
+function wwanModemForInterface(wwan, iface) {
+  var value = wwan || {}
+  if (!iface) return null
+  var mods = Array.isArray(value.modems) && value.modems.length > 0
+    ? value.modems
+    : (value.available ? [value] : [])
+  for (var i = 0; i < mods.length; i++) {
+    var m = mods[i]
+    if (m.netif === iface || m.netdev === iface) return m
+  }
+  return null
 }
 
 function formatHeaderSpeed(mbps, fmt) {
@@ -608,32 +661,56 @@ function canForgetNetwork(network, savedProfiles) {
 }
 
 // One-shot cellular probe.
-// mmcli carries modem-wide truth (state, failure reason, power, registration,
-// signal quality, access technology, operator); nmcli carries the radio kill
-// switch and the GSM connection profiles. Emits a `wwan` header line then one
-// `profile` line per profile; prints nothing at all when there is no modem (or
-// no mmcli), which parseWwanStatus reads as "unavailable".
-//
-// state-failed-reason is why the modem object is dead: "sim-missing" here is
-// routinely wrong (ModemManager reports it whenever its own QMI init failed,
-// even with a working SIM), so it is surfaced as a reason string and left for
-// the UI to word, not acted on. power-state distinguishes "the radio is off"
-// from "the modem is broken", which otherwise look identical.
-//
-// Profile lines are split from the right so an escaped colon inside a profile
-// name cannot misalign the UUID/active fields.
-var wwanStatusScript =
-  "m=$(mmcli -J -m any 2>/dev/null); " +
-  "dev=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2 == \"gsm\" { print $1; exit }'); " +
-  "[ -n \"$m\" ] || [ -n \"$dev\" ] || exit 0; " +
-  "radio=$(nmcli -t -f wwan radio 2>/dev/null); " +
-  "netif=$(nmcli -g GENERAL.IP-IFACE device show \"$dev\" 2>/dev/null); " +
-  "[ -n \"$netif\" ] || netif=\"$dev\"; " +
-  "if [ -n \"$m\" ] && vals=$(printf '%s' \"$m\" | jq -r '[(.modem.generic.state // \"\"), (.modem.generic[\"state-failed-reason\"] // \"\"), (.modem.generic[\"power-state\"] // \"\"), (.modem.generic[\"signal-quality\"].value // -1), (.modem.generic[\"access-technologies\"][0] // \"\"), ((.modem[\"3gpp\"][\"operator-name\"] // .modem[\"3gpp\"][\"operator-code\"]) // \"\")] | @tsv' 2>/dev/null) && [ -n \"$vals\" ]; then " +
-  "printf 'wwan\\t%s\\t%s\\t%s\\t%s\\n' \"$vals\" \"$radio\" \"$dev\" \"$netif\"; " +
-  "else " +
-  "printf 'wwan\\t\\t\\t\\t\\t\\t\\t%s\\t%s\\t%s\\n' \"$radio\" \"$dev\" \"$netif\"; fi; " +
-  "nmcli -t -f NAME,UUID,ACTIVE,TYPE connection show 2>/dev/null | awk '$0 ~ /:gsm$/ { line=$0; sub(/:gsm$/, \"\", line); active=line; sub(/^.*:/, \"\", active); sub(/:[^:]*$/, \"\", line); uuid=line; sub(/^.*:/, \"\", uuid); sub(/:[^:]*$/, \"\", line); name=line; gsub(/\\\\:/, \":\", name); printf \"profile\\t%s\\t%s\\t%s\\n\", name, uuid, active }'"
+// mmcli carries per-modem truth (registration, state-failed-reason,
+// power-state, signal quality, access technology, operator); nmcli carries the
+// radio kill switch, control devices and GSM connection profiles. Emits one
+// 10-field `wwan` header per modem (state, failedReason, power, signal, tech,
+// operator, radio, netdev, netif) matched by primary port or port list, and
+// one `profile` line per GSM connection with its NM device on column 5.
+// LC_ALL=C pins nmcli's yes/no/enabled vocabulary to English.
+// Columns before NAME (UUID,ACTIVE,TYPE,DEVICE) contain no colons, so NAME can
+// be the trailing field and only unescapes `\:` without column-shift bugs.
+// state-failed-reason is surfaced as text, never acted on: ModemManager often
+// reports sim-missing for its own QMI init failure with a working SIM.
+var wwanStatusScript = [
+  "export LC_ALL=C",
+  "set -u",
+  "radio=$(nmcli -t -f wwan radio 2>/dev/null || true)",
+  "gsm_devs=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2 == \"gsm\" { print $1 }')",
+  "mids=$(mmcli -L 2>/dev/null | sed -n 's#.*/Modem/\\([0-9][0-9]*\\).*#\\1#p' || true)",
+  "covered=''",
+  "for mid in $mids; do",
+  "  m=$(mmcli -J -m \"$mid\" 2>/dev/null || true)",
+  "  [ -n \"$m\" ] || continue",
+  "  dev=\"\"",
+  "  primary=$(printf '%s' \"$m\" | jq -r '.modem.generic[\"primary-port\"] // \"\"' 2>/dev/null || true)",
+  "  for gd in $gsm_devs; do",
+  "    if [ \"$gd\" = \"$primary\" ] || printf '%s' \"$m\" | jq -e --arg d \"$gd\" 'any(.modem.generic.ports[]?; startswith($d + \" \"))' >/dev/null 2>&1; then dev=\"$gd\"; break; fi",
+  "  done",
+  "  if [ -z \"$dev\" ]; then dev=\"$primary\"; fi",
+  "  [ -n \"$dev\" ] || continue",
+  "  netif=$(nmcli -g GENERAL.IP-IFACE device show \"$dev\" 2>/dev/null | head -n 1 || true)",
+  "  [ -n \"$netif\" ] || netif=\"$dev\"",
+  "  if vals=$(printf '%s' \"$m\" | jq -r '[(.modem.generic.state // \"\"), (.modem.generic[\"state-failed-reason\"] // \"\"), (.modem.generic[\"power-state\"] // \"\"), (.modem.generic[\"signal-quality\"].value // -1), (.modem.generic[\"access-technologies\"][0] // \"\"), ((.modem[\"3gpp\"][\"operator-name\"] // .modem[\"3gpp\"][\"operator-code\"]) // \"\")] | @tsv' 2>/dev/null) && [ -n \"$vals\" ]; then",
+  "    printf 'wwan\\t%s\\t%s\\t%s\\t%s\\n' \"$vals\" \"$radio\" \"$dev\" \"$netif\"",
+  "  else",
+  "    printf 'wwan\\t\\t\\t\\t\\t\\t\\t%s\\t%s\\t%s\\n' \"$radio\" \"$dev\" \"$netif\"",
+  "  fi",
+  "  covered=\"$covered $dev\"",
+  "done",
+  "for gd in $gsm_devs; do",
+  "  case \" $covered \" in *\" $gd \"*) continue ;; esac",
+  "  netif=$(nmcli -g GENERAL.IP-IFACE device show \"$gd\" 2>/dev/null | head -n 1 || true)",
+  "  [ -n \"$netif\" ] || netif=\"$gd\"",
+  "  printf 'wwan\\t\\t\\t\\t\\t\\t\\t%s\\t%s\\t%s\\n' \"$radio\" \"$gd\" \"$netif\"",
+  "done",
+  "nmcli -t -f UUID,ACTIVE,TYPE,DEVICE,NAME connection show 2>/dev/null | awk -F: '$3 == \"gsm\" {",
+  "  uuid=$1; active=$2; dev=$4; name=$0",
+  "  sub(/^[^:]*:[^:]*:[^:]*:[^:]*:/, \"\", name)",
+  "  gsub(/\\\\:/, \":\", name)",
+  "  printf \"profile\\t%s\\t%s\\t%s\\t%s\\n\", name, uuid, active, dev",
+  "}'"
+].join("\n")
 
 // One-shot hotspot probe (omarchy-network-hotspot status): plain key/value
 // lines naming the AP interface, whether that interface can host an AP, the
@@ -651,23 +728,23 @@ function parseHotspotStatus(raw) {
     // ap=no means the radio cannot host an AP at all, not that it is off.
     apCapable: values.ap === "yes",
     // ufw drops forwarded packets and inbound DHCP/DNS by default. A client
-    // needs all three openings: without forwarding it has an address and no
-    // route out, and without DHCP it never gets an address at all, so each is
-    // reported separately rather than collapsed into one "blocked" bit.
+    // needs all three openings only while ufw is enabled; when ufw itself is
+    // off (forward=off), none of its rules are blocking clients.
+    firewallEnabled: values.forward !== "off",
     forward: values.forward === "yes",
     dhcp: values.dhcp === "yes",
     dns: values.dns === "yes",
+    routeIface: values.uplink || "",
     clients: isNaN(clients) ? 0 : clients
   }
 }
 
-// True when a client would be stranded: the hotspot is up but one of the
-// firewall openings a client needs is missing. The value names them in the
-// order they are hit, so the panel can say what to fix rather than just that
-// something is wrong.
+// True when a client would be stranded: the hotspot is up and ufw is enabled,
+// but one of the firewall openings a client needs is missing. Names them in
+// the order they are hit so the panel can say what to fix.
 function hotspotBlocked(status) {
   var value = status || {}
-  if (!value.active) return ""
+  if (!value.active || value.firewallEnabled === false) return ""
   var missing = []
   if (!value.dhcp) missing.push("DHCP")
   if (!value.dns) missing.push("DNS")
@@ -675,24 +752,68 @@ function hotspotBlocked(status) {
   return missing.join(", ")
 }
 
-// What the hotspot is actually sharing. The point of the feature is the
-// cellular link over the tunnel, so the panel states that rather than
-// implying the hotspot rebroadcasts whatever Wi-Fi the machine was on.
-function hotspotEgress(wwan) {
-  if (wwan && wwan.available && wwan.state === "connected") {
-    // The access technology is what fits on the hero meta line beside the
-    // switches; the carrier name is spelled out in the body's Sharing row.
-    return accessTechLabel(wwan.tech) || wwan.operator || "Cellular"
+// The modem actually carrying the hotspot's default route (or the mirrored
+// primary modem when there is no route yet). Multi-modem hosts can share a
+// secondary modem's bearer without mislabelling it from the primary mirror.
+function hotspotRouteModem(status, wwan) {
+  var w = wwan || {}
+  if (!w.available) return null
+  var route = status && status.routeIface
+  if (!route) return w
+  return wwanModemForInterface(w, route)
+}
+
+// Whether the hotspot's clients' traffic reaches the internet through the
+// active cellular data bearer. Requires the cellular data connection to be
+// connected AND the route to run over its bearer (or a tunnel over a connected
+// bearer), not merely a modem being present on the bus.
+function hotspotUplinkIsCellular(status, wwan) {
+  var w = wwan || {}
+  if (!w.available) return false
+  var st = status || {}
+  var route = st.routeIface
+  if (!route) return w.state === "connected"
+  var m = hotspotRouteModem(st, w)
+  if (m && m.state === "connected" && (route === m.netif || route === m.netdev)) return true
+  if (/^(tun|tap|utun|tailscale|wg|singbox)/.test(route)) return w.state === "connected"
+  return false
+}
+
+// What the hotspot is actually sharing: the active route's uplink, not modem
+// presence. Hero meta abbreviates cellular to 4G/5G and wired to Ethernet.
+function hotspotRouteIsDeadCellular(status, wwan) {
+  var route = status && status.routeIface
+  if (!route) return false
+  var w = wwan || {}
+  if (route === w.netif || route === w.netdev) return true
+  return w.available && (/^wwan/.test(route) || !!wwanModemForInterface(w, route))
+}
+
+function hotspotEgress(status, wwan, cellularLabel, ethernetLabel) {
+  var cl = cellularLabel || "Cellular"
+  var el = ethernetLabel || "Ethernet"
+  var st = status || {}
+  if (hotspotUplinkIsCellular(st, wwan)) {
+    var m = hotspotRouteModem(st, wwan) || wwan
+    return accessTechLabel(m.tech) || m.operator || cl
   }
-  if (wwan && wwan.available) return "Cellular"
+  if (hotspotRouteIsDeadCellular(st, wwan)) return ""
+  if (st.routeIface) return el
   return ""
 }
 
-// The carrier as the body's Sharing row states it, independent of what the
-// hero meta abbreviates to.
-function hotspotCarrier(wwan) {
-  if (!wwan || !wwan.available) return ""
-  return wwan.operator || "Cellular"
+// The body's Sharing row states the carrier (or wired uplink) in full.
+function hotspotCarrier(status, wwan, cellularLabel, ethernetLabel) {
+  var cl = cellularLabel || "Cellular"
+  var el = ethernetLabel || "Ethernet"
+  var st = status || {}
+  if (hotspotUplinkIsCellular(st, wwan)) {
+    var m = hotspotRouteModem(st, wwan) || wwan
+    return m.operator || cl
+  }
+  if (hotspotRouteIsDeadCellular(st, wwan)) return ""
+  if (st.routeIface) return el
+  return ""
 }
 
 function networkFailureReason(reason, needsCredentials, reasons, tr) {
@@ -742,6 +863,7 @@ if (typeof module !== "undefined") {
     accessTechLabel: accessTechLabel,
     parseWwanStatus: parseWwanStatus,
     wwanDetail: wwanDetail,
+    wwanModemForInterface: wwanModemForInterface,
     wwanStatusScript: wwanStatusScript,
     parseHotspotStatus: parseHotspotStatus,
     hotspotEgress: hotspotEgress,

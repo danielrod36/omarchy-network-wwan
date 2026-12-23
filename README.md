@@ -10,10 +10,12 @@ Omarchy's network panel is built on Quickshell's `Networking` service, whose
 With LTE as your only link, the widget reads **disconnected** and offers no way
 to manage the connection.
 
-This fork adds cellular as a polled `mmcli`/`nmcli` probe alongside the native
+This fork adds cellular via an `mmcli`/`nmcli` probe alongside the native
 service (Quickshell cannot see modems, so there is nothing to bind to):
 
-- Bar pill tracks the modem even with the panel closed (15s cadence, 4s open)
+- Bar pill tracks the modem even with the panel closed, via `nmcli monitor` and
+  ModemManager D-Bus event streams (plus ufw file watches); a 5s refresh timer
+  runs only while the panel is open
 - Signal bars, access technology (2G/3G/4G/5G) and carrier name in the hero
 - CELLULAR section listing GSM connection profiles — click to connect, click
   again to drop the data bearer
@@ -103,8 +105,11 @@ three separate openings, and missing any one looks identical from the client —
 
 The panel names whichever is missing rather than gesturing at the firewall, and
 offers a one-click `pkexec omarchy-network-hotspot forward` that installs all
-three. They are persistent and scoped to the AP interface; the DNS rule is
-additionally scoped to the hotspot subnet.
+three (four rules: forwarding, DHCP, UDP DNS, TCP DNS). They are persistent and
+scoped to the AP interface; DNS covers both UDP and TCP 53 so truncated replies
+can fall back to TCP. Firewall rules are matched by `-j ACCEPT`, interface,
+port and protocol, so DROP rules never count as permission and an inactive
+firewall is never reported as blocking clients.
 
 ## Layout
 

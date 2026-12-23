@@ -92,11 +92,11 @@ Panel {
   property string pendingBand: ""
   // ---- Cellular / WWAN -------------------------------------------------
   // Quickshell's Networking service cannot see modem devices (DeviceType
-  // covers Wifi and Wired only), so cellular state comes from a polled
-  // mmcli/nmcli probe (Model.wwanStatusScript). The poll also runs while
-  // the panel is closed, at a slower cadence, so the bar pill tracks the
-  // modem. Profiles are pre-created with nmcli; the panel connects and
-  // disconnects them but never edits APN or SIM settings.
+  // covers Wifi and Wired only), so cellular state comes from an mmcli/nmcli
+  // probe (Model.wwanStatusScript) driven by NetworkManager/ModemManager event
+  // streams while closed and a 5s refresh only while open. Profiles are
+  // pre-created with nmcli; the panel connects and disconnects them but never
+  // edits APN or SIM settings.
   property var wwan: ({ available: false, profiles: [] })
   // In-flight cellular action: the profile UUID being connected, "device"
   // while the data bearer is being dropped, or "radio" while the modem's
@@ -110,6 +110,8 @@ Panel {
   // with the status helper, because a machine without it must not show a
   // button that cannot do anything.
   property bool wwanRecoveryAvailable: false
+  // Slot within the hotspot section's stacked controls (toggle, qr, forward).
+  property int hotspotIndex: 0
 
   // ---- Wi-Fi hotspot ---------------------------------------------------
   // The share-the-cellular-link switch. One radio cannot be a station and an
@@ -326,21 +328,24 @@ Panel {
   function toggleWwan() {
     if (!networkManagerAvailable || wwanAction !== "") return
     wwanAction = "radio"
-    wwanActionProc.command = ["nmcli", "radio", "wwan", wwan.radio === "enabled" ? "off" : "on"]
+    wwanActionProc.command = ["env", "LC_ALL=C", "nmcli", "radio", "wwan", wwan.radio === "enabled" ? "off" : "on"]
     wwanActionProc.running = true
   }
 
   function connectWwanProfile(profile) {
     if (!profile || !profile.uuid || wwanAction !== "") return
     wwanAction = profile.uuid
-    wwanActionProc.command = ["nmcli", "connection", "up", "uuid", profile.uuid]
+    wwanActionProc.command = ["env", "LC_ALL=C", "nmcli", "connection", "up", "uuid", profile.uuid]
     wwanActionProc.running = true
   }
 
-  function disconnectWwan() {
-    if (wwanAction !== "" || !wwan.netdev) return
+  function disconnectWwan(device) {
+    // An active profile carries its own modem's device; only fall back to
+    // the primary modem's netdev when no device was passed.
+    var target = device || wwan.netdev
+    if (wwanAction !== "" || !target) return
     wwanAction = "device"
-    wwanActionProc.command = ["nmcli", "device", "disconnect", wwan.netdev]
+    wwanActionProc.command = ["env", "LC_ALL=C", "nmcli", "device", "disconnect", target]
     wwanActionProc.running = true
   }
 
@@ -352,7 +357,7 @@ Panel {
     if (wwanAction !== "") return
     var profile = wwanProfiles[wwanIndex] || null
     if (!profile) return
-    if (profile.active) disconnectWwan()
+    if (profile.active) disconnectWwan(profile.device || wwan.netdev)
     else connectWwanProfile(profile)
   }
 
@@ -391,23 +396,57 @@ Panel {
   // Enabling forwarding is a persistent root change, so the shell asks polkit
   // for it. The probe afterwards refreshes `forward` and retires the warning.
   function allowHotspotForwarding() {
-    if (forwardAction !== "") return
+    if (forwardAction !== "" || !forwardProc || forwardProc.running) return
     forwardAction = "allow"
-    Quickshell.execDetached(["pkexec", hotspotScript, "forward"])
-    // polkit settles the prompt out of band; poll for the rule to appear.
-    forwardPoll.restart()
+    // Running pkexec as a Process lets us refresh once ufw has actually
+    // finished (and once polkit returns), instead of polling on a timer.
+    forwardProc.command = ["pkexec", hotspotScript, "forward"]
+    forwardProc.running = true
   }
 
   function updateHotspot(raw) {
     hotspot = Model.parseHotspotStatus(raw)
+    clampHotspotIndex()
+  }
+
+  // The hotspot section's controls stack vertically; keyboard navigation
+  // walks them one by one and Enter activates only the selected one.
+  function hotspotSlots() {
+    var slots = ["toggle"]
+    if (canShareHotspotQr) slots.push("qr")
+    if (hotspotBlocked() !== "") slots.push("forward")
+    return slots
+  }
+
+  function hotspotSlotIndex(kind) {
+    return hotspotSlots().indexOf(kind)
+  }
+
+  function clampHotspotIndex() {
+    var last = Math.max(0, hotspotSlots().length - 1)
+    if (hotspotIndex > last) hotspotIndex = last
+    if (hotspotIndex < 0) hotspotIndex = 0
+  }
+
+  function selectHotspotByDelta(delta) {
+    var slots = hotspotSlots()
+    hotspotIndex = Math.max(0, Math.min(slots.length - 1, hotspotIndex + delta))
+  }
+
+  function activateHotspotSelected() {
+    clampHotspotIndex()
+    var slot = hotspotSlots()[hotspotIndex]
+    if (slot === "qr") showHotspotQr()
+    else if (slot === "forward") allowHotspotForwarding()
+    else toggleHotspot()
   }
 
   function hotspotEgress() {
-    return Model.hotspotEgress(wwan)
+    return Model.hotspotEgress(hotspot, wwan, "Cellular", "Ethernet")
   }
 
   function hotspotCarrier() {
-    return Model.hotspotCarrier(wwan)
+    return Model.hotspotCarrier(hotspot, wwan, "Cellular", "Ethernet")
   }
 
   // Names the ufw openings a client is missing, or "" when it can reach the
@@ -425,6 +464,7 @@ Panel {
   }
 
   ShellIpc {
+    id: networkIpc
     target: "omarchy.network"
 
     function open() { root.open() }
@@ -959,10 +999,11 @@ Panel {
     // Relabel it as wwan and pin the cellular readings the hero header
     // shows — matching the IP interface, since NM names the broadband
     // device itself by its control netdev (cdc-wdm0).
-    if (next.iface && wwan.netif && next.iface === wwan.netif) {
+    var matchedModem = Model.wwanModemForInterface(wwan, next.iface)
+    if (next.iface && matchedModem) {
       next.type = "wwan"
-      next.wwan_signal = wwan.signal
-      next.wwan_tech = wwan.tech
+      next.wwan_signal = matchedModem.signal
+      next.wwan_tech = matchedModem.tech
     }
 
     // A band change tears the link down and brings it back, and the status
@@ -1644,8 +1685,8 @@ Panel {
   }
 
   // Launch only. systemctl start returns immediately (the helper passes
-  // --no-block) because the ladder takes minutes; the cellular poll reports
-  // the outcome, so this just clears the button's busy state.
+  // --no-block) because the ladder takes minutes; NM/ModemManager events and
+  // the open-panel refresh report the outcome, so this just clears the busy flag.
   Process {
     id: wwanRecoverProc
     command: [root.wwanHelperScript, "recover"]
@@ -1668,26 +1709,12 @@ Panel {
     }
   }
 
-  // Bounded follow-up after the polkit prompt: the rule lands a moment after
-  // the user authenticates, and there is no signal to wait on.
-  Timer {
-    id: forwardPoll
-    interval: 1500
-    repeat: true
-    onTriggered: {
-      if (root.hotspotBlocked() === "") {
-        root.forwardAction = ""
-        forwardPoll.stop()
-      } else if (--forwardPollAttempts <= 0) {
-        // Timed out: most likely the polkit prompt was dismissed. Drop back
-        // to the actionable button rather than leaving it stuck on "Allowing…".
-        root.forwardAction = ""
-        forwardPoll.stop()
-      }
+  Process {
+    id: forwardProc
+    onExited: {
+      root.forwardAction = ""
       if (!hotspotProc.running) hotspotProc.running = true
     }
-    property int forwardPollAttempts: 20
-    onRunningChanged: if (running) forwardPollAttempts = 20
   }
 
   Process {
@@ -1718,28 +1745,95 @@ Panel {
     }
   }
 
-  // Cellular poll. Slower than the open-panel cadence on purpose: while
-  // closed only the bar pill cares, and a modem's registration and signal
-  // barely move. The interval change restarts the timer, which is fine.
-  Timer {
-    id: wwanPoll
-    interval: root.opened ? 4000 : 15000
-    repeat: true
+  // Closed-panel updates are event-driven, never periodic subprocess polls:
+  // nmcli monitor pushes NetworkManager changes (profiles, device state,
+  // hotspot activation) and ModemManager's D-Bus stream pushes registration
+  // and signal-quality changes. Debounce timers run only briefly after an
+  // event arrives.
+  Process {
+    id: nmMonitor
+    command: ["env", "LC_ALL=C", "nmcli", "monitor"]
     running: true
-    triggeredOnStart: true
+    stdout: SplitParser { onRead: nmEventDebounce.restart() }
+    onExited: nmMonitorRestart.restart()
+  }
+
+  Timer {
+    id: nmMonitorRestart
+    interval: 3000
+    repeat: false
+    onTriggered: if (!nmMonitor.running) nmMonitor.running = true
+  }
+
+  // ModemManager stream only runs once a modem has been seen: machines with
+  // no modem never spawn a D-Bus monitor for a bus name that isn't there.
+  Process {
+    id: mmMonitor
+    command: ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"]
+    running: root.wwanAvailable
+    stdout: SplitParser { onRead: mmEventDebounce.restart() }
+    onExited: mmMonitorRestart.restart()
+  }
+
+  Timer {
+    id: mmMonitorRestart
+    interval: 5000
+    repeat: false
+    onTriggered: if (root.wwanAvailable && !mmMonitor.running) mmMonitor.running = true
+  }
+
+  // ufw writes its rules files on every rule edit; world-readable file
+  // watches catch external `sudo ufw` edits with no polling at all.
+  FileView {
+    path: "/etc/ufw/user.rules"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: hotspotEventDebounce.restart()
+  }
+
+  FileView {
+    path: "/etc/ufw/ufw.conf"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: hotspotEventDebounce.restart()
+  }
+
+  Timer {
+    id: nmEventDebounce
+    interval: 300
+    repeat: false
+    onTriggered: {
+      if (!wwanProc.running) wwanProc.running = true
+      if (!hotspotProc.running && !hotspotActionProc.running) hotspotProc.running = true
+    }
+  }
+
+  Timer {
+    id: mmEventDebounce
+    interval: 400
+    repeat: false
     onTriggered: if (!wwanProc.running) wwanProc.running = true
   }
 
-  // Hotspot poll, same reasoning as the cellular one: a client count and an
-  // activation state move slowly, and the bar pill is the only reader while
-  // the panel is closed.
   Timer {
-    id: hotspotPoll
-    interval: root.opened ? 5000 : 20000
-    repeat: true
-    running: true
-    triggeredOnStart: true
+    id: hotspotEventDebounce
+    interval: 300
+    repeat: false
     onTriggered: if (!hotspotProc.running && !hotspotActionProc.running) hotspotProc.running = true
+  }
+
+  // While the panel is open, refresh client counts and readings on a slow
+  // cadence (AP station association alone need not emit an NM D-Bus signal).
+  // Gated strictly on the panel being open, so it never runs while idle.
+  Timer {
+    id: openPanelProbe
+    interval: 5000
+    repeat: true
+    running: root.opened
+    onTriggered: {
+      if (!wwanProc.running) wwanProc.running = true
+      if (!hotspotProc.running && !hotspotActionProc.running) hotspotProc.running = true
+    }
   }
 
   // Poll details while the panel is open so the IP/route header catches up
@@ -1943,7 +2037,8 @@ Panel {
               // The hotspot section sits between DNS and cellular, matching
               // where it renders.
               root.focusSection = "hotspot"
-            } else if (root.wwanProfiles.length > 0) {
+              root.clampHotspotIndex()
+            } else if (root.wwanAvailable && root.wwanProfiles.length > 0) {
               root.focusSection = "cellular"
               if (root.wwanIndex < 0) root.wwanIndex = 0
             } else if (root.wifiNetworks.length > 0) {
@@ -1951,9 +2046,15 @@ Panel {
               if (root.selectedIndex < 0) root.selectedIndex = 0
             }
           } else if (root.focusSection === "hotspot") {
-            if (dy < 0) {
+            // Stacked controls walk vertically; k leaves to DNS only from
+            // the first control, j leaves to cellular/Wi-Fi after the last.
+            if (dy < 0 && root.hotspotIndex > 0) {
+              root.selectHotspotByDelta(-1)
+            } else if (dy < 0) {
               root.focusSection = "dns"
-            } else if (root.wwanProfiles.length > 0) {
+            } else if (root.hotspotIndex < root.hotspotSlots().length - 1) {
+              root.selectHotspotByDelta(1)
+            } else if (root.wwanAvailable && root.wwanProfiles.length > 0) {
               root.focusSection = "cellular"
               if (root.wwanIndex < 0) root.wwanIndex = 0
             } else if (root.wifiNetworks.length > 0) {
@@ -1961,9 +2062,11 @@ Panel {
               if (root.selectedIndex < 0) root.selectedIndex = 0
             }
           } else if (root.focusSection === "cellular") {
-            // One cursor row per profile; k escapes to the hotspot section
-            // when it is on screen, then DNS; j continues into the wifi list.
-            if (dy < 0) {
+            // One cursor row per profile; k steps up through profiles and
+            // leaves only from the first; j continues down and into Wi-Fi.
+            if (dy < 0 && root.wwanIndex > 0) {
+              root.wwanIndex = Math.max(0, root.wwanIndex - 1)
+            } else if (dy < 0) {
               root.focusSection = root.canToggleHotspot ? "hotspot" : "dns"
             } else if (root.wwanIndex < root.wwanProfiles.length - 1) {
               root.wwanIndex = Math.max(0, Math.min(root.wwanProfiles.length - 1, root.wwanIndex + dy))
@@ -1989,13 +2092,15 @@ Panel {
               root.savedIndex = Math.max(0, Math.min(root.savedWifiProfiles.length - 1, root.savedIndex + dy))
             }
           } else {  // wifi
-            // k from the top row escapes back up to the cellular list when
-            // it's on screen, otherwise the DNS row, rather than wrapping
-            // around to the bottom of the list.
+            // k from the top row climbs to the cellular list, then hotspot,
+            // then DNS -- visiting every visible section above it.
             if (dy < 0 && root.selectedIndex <= 0) {
-              if (root.wwanProfiles.length > 0) {
+              if (root.wwanAvailable && root.wwanProfiles.length > 0) {
                 root.focusSection = "cellular"
                 root.wwanIndex = Math.max(0, root.wwanProfiles.length - 1)
+              } else if (root.canToggleHotspot) {
+                root.focusSection = "hotspot"
+                root.clampHotspotIndex()
               } else {
                 root.focusSection = "dns"
               }
@@ -2022,7 +2127,7 @@ Panel {
           else if (root.focusSection === "portal") root.openCaptivePortal()
           else if (root.focusSection === "band") root.activateBand()
           else if (root.focusSection === "dns") root.activateDns()
-          else if (root.focusSection === "hotspot") root.showHotspotQr()
+          else if (root.focusSection === "hotspot") root.activateHotspotSelected()
           else if (root.focusSection === "cellular") root.activateWwanSelected()
           else if (root.focusSection === "saved") {
             if (root.savedIndex >= 0 && root.savedIndex < root.savedWifiProfiles.length)
@@ -2488,15 +2593,17 @@ Panel {
           checked: root.hotspotActive
           foreground: root.bar.foreground
           fontFamily: root.bar.fontFamily
-          hasCursor: root.cursorActive && root.focusSection === "hotspot"
+          hasCursor: root.cursorActive && root.focusSection === "hotspot" && root.hotspotIndex === root.hotspotSlotIndex("toggle")
           onHovered: function(on) {
             if (!on) return
             root.cursorActive = true
             root.focusSection = "hotspot"
+            root.hotspotIndex = Math.max(0, root.hotspotSlotIndex("toggle"))
           }
           onClicked: {
             root.cursorActive = true
             root.focusSection = "hotspot"
+            root.hotspotIndex = Math.max(0, root.hotspotSlotIndex("toggle"))
             root.toggleHotspot()
           }
         }
@@ -2511,11 +2618,12 @@ Panel {
           fontFamily: root.bar.fontFamily
           verticalPadding: Style.space(8)
           bordered: true
-          hasCursor: root.cursorActive && root.focusSection === "hotspot"
+          hasCursor: root.cursorActive && root.focusSection === "hotspot" && root.hotspotIndex === root.hotspotSlotIndex("qr")
           onHovered: function(on) {
             if (!on) return
             root.cursorActive = true
             root.focusSection = "hotspot"
+            root.hotspotIndex = Math.max(0, root.hotspotSlotIndex("qr"))
           }
           onClicked: root.showHotspotQr()
         }
@@ -2573,11 +2681,12 @@ Panel {
           verticalPadding: Style.space(8)
           bordered: true
           enabled: root.forwardAction === ""
-          hasCursor: root.cursorActive && root.focusSection === "hotspot" && root.forwardAction === ""
+          hasCursor: root.cursorActive && root.focusSection === "hotspot" && root.hotspotIndex === root.hotspotSlotIndex("forward") && root.forwardAction === ""
           onHovered: function(on) {
             if (!on) return
             root.cursorActive = true
             root.focusSection = "hotspot"
+            root.hotspotIndex = Math.max(0, root.hotspotSlotIndex("forward"))
           }
           onClicked: root.allowHotspotForwarding()
         }
